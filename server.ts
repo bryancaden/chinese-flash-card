@@ -245,6 +245,96 @@ Example Input: "溫暖" -> Output: "春天的陽光非常溫暖，照在身上�
   }
 });
 
+// In-memory cache for generated TTS audio to ensure instant replay with zero latency
+const ttsAudioCache = new Map<string, string>(); // key: `${lang}:${word}` -> base64 Data URL
+
+// Helper: Convert raw PCM (24kHz 16-bit Mono) into standard playable WAV format
+function pcmToWav(pcmData: Buffer, sampleRate = 24000, numChannels = 1, bitsPerSample = 16): Buffer {
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = pcmData.length;
+  const header = Buffer.alloc(44);
+
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16); // Subchunk1Size (16 for PCM)
+  header.writeUInt16LE(1, 20); // AudioFormat (1 for PCM)
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(dataSize, 40);
+
+  return Buffer.concat([header, pcmData]);
+}
+
+// API endpoint for studio-quality Text-to-Speech (especially solving iPhone/Safari Mandarin fallback)
+app.post("/api/tts", async (req, res): Promise<any> => {
+  try {
+    const { word, lang = "putonghua" } = req.body;
+    if (!word || typeof word !== "string") {
+      return res.status(400).json({ error: "No word provided." });
+    }
+
+    const trimmedWord = word.trim();
+    const cacheKey = `${lang}:${trimmedWord}`;
+
+    if (ttsAudioCache.has(cacheKey)) {
+      return res.json({ audio: ttsAudioCache.get(cacheKey), cached: true });
+    }
+
+    if (!ai) {
+      return res.status(200).json({ fallback: true, message: "AI not configured, fallback to client voice" });
+    }
+
+    // Prepare language prompt for Gemini TTS
+    const promptText = lang === "putonghua" 
+      ? `请用标准清晰的普通话读出词语：${trimmedWord}`
+      : `请用标准粤语广州话朗读词语：${trimmedWord}`;
+
+    const response = await ai.models.generateContent({
+      model: "gemini-3.1-flash-tts-preview",
+      contents: [{ parts: [{ text: promptText }] }],
+      config: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          voiceConfig: {
+            // 'Kore' delivers exceptionally clear, natural standard pronunciation for Chinese
+            prebuiltVoiceConfig: { voiceName: "Kore" },
+          },
+        },
+      },
+    });
+
+    const candidatePart = response.candidates?.[0]?.content?.parts?.[0];
+    const rawPcmBase64 = candidatePart?.inlineData?.data;
+
+    if (rawPcmBase64) {
+      const pcmBuffer = Buffer.from(rawPcmBase64, "base64");
+      const wavBuffer = pcmToWav(pcmBuffer, 24000, 1, 16);
+      const audioDataUrl = `data:audio/wav;base64,${wavBuffer.toString("base64")}`;
+
+      // Store in memory cache (cap size to 500 items)
+      if (ttsAudioCache.size > 500) {
+        const firstKey = ttsAudioCache.keys().next().value;
+        if (firstKey) ttsAudioCache.delete(firstKey);
+      }
+      ttsAudioCache.set(cacheKey, audioDataUrl);
+
+      return res.json({ audio: audioDataUrl, cached: false });
+    }
+
+    return res.status(200).json({ fallback: true, message: "No audio generated, fallback to client voice" });
+  } catch (err: any) {
+    console.warn("TTS Generation warning (will fallback to client speech):", err.message || err);
+    return res.status(200).json({ fallback: true, error: err.message });
+  }
+});
+
 // Configure Vite integration for development, standard static serving for production
 async function start() {
   if (process.env.NODE_ENV !== "production") {

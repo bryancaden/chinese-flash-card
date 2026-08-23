@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { Volume2, RotateCw, ChevronLeft, ChevronRight, Shuffle, Check, AlertCircle, Trash2, Languages, Sparkles, PencilLine, X, Play, Pause, Zap, Settings, Lightbulb } from "lucide-react";
 import { WordItem, ChallengeMode, DeckOrder, CardStatus, LanguageType } from "../types";
-import { speakWord } from "../utils";
+import { speakWord, prefetchTTS } from "../utils";
 import { DictationCanvas } from "./DictationCanvas";
 
 // Offline cache for instant Mandarin Pinyin lookup on starter vocabulary words
@@ -167,7 +167,13 @@ export const FlashcardContainer: React.FC<FlashcardContainerProps> = ({
     } else {
       setExampleSentence("");
     }
-  }, [wordItem]);
+
+    // Prefetch audio in background for instant playback on mobile/iPhone
+    prefetchTTS(targetWord, voiceLanguage);
+    if (voiceLanguage !== "putonghua") {
+      prefetchTTS(targetWord, "putonghua");
+    }
+  }, [wordItem, voiceLanguage]);
 
   const handleToggleSentence = async (e: React.MouseEvent) => {
     e.stopPropagation(); // crucial to prevent flipping the card!

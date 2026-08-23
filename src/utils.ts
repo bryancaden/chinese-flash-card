@@ -130,68 +130,104 @@ function toSimplified(text: string): string {
   return text.split("").map(char => T2S_MAP[char] || char).join("");
 }
 
-export function speakWord(word: string, lang: LanguageType) {
-  if (!("speechSynthesis" in window)) {
+// In-memory client-side audio cache for zero-latency playback and iOS Safari compatibility
+const clientAudioCache = new Map<string, string>();
+let currentAudioElement: HTMLAudioElement | null = null;
+
+// Prefetch audio in background so clicks are instant and bypass iOS async audio restrictions
+export async function prefetchTTS(word: string, lang: LanguageType) {
+  if (!word || typeof window === "undefined") return;
+  const cacheKey = `${lang}:${word.trim()}`;
+  if (clientAudioCache.has(cacheKey)) return;
+
+  try {
+    const res = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ word: word.trim(), lang }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.audio) {
+        clientAudioCache.set(cacheKey, data.audio);
+      }
+    }
+  } catch {
+    // Silently ignore prefetch network errors
+  }
+}
+
+function speakWithWebSpeech(word: string, lang: LanguageType): boolean {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
     return false;
   }
-  
+
   // Cancel active/queued speech to prevent overlapping sounds
   window.speechSynthesis.cancel();
-  
+
   // Traditional Chinese characters can trigger fallback behavior in iOS Safari and macOS Safari
   // where the browser routes speech playback to the Cantonese (zh-HK) speech synthesis engine.
   // Converting text to Simplified Chinese representation guarantees the browser routes the utterance
   // cleanly into correct standard Mandarin/Putonghua pronunciation (zh-CN) on standard systems.
   const textToSpeak = lang === "putonghua" ? toSimplified(word) : word;
   const utterance = new SpeechSynthesisUtterance(textToSpeak);
-  
+
   // Default target language codes (using standard BCP-47 identifiers)
   let targetLang = lang === "cantonese" ? "zh-HK" : "zh-CN";
   utterance.lang = targetLang;
 
   const voices = window.speechSynthesis.getVoices();
-  let selectedVoice = null;
+  let selectedVoice: SpeechSynthesisVoice | null = null;
 
   // Helper matching rule to cleanly identify if a voice is Cantonese
   const isCantoneseVoice = (v: SpeechSynthesisVoice) => {
-    const l = v.lang.toLowerCase();
-    const n = v.name.toLowerCase();
+    const l = (v.lang || "").toLowerCase().replace(/_/g, "-");
+    const n = (v.name || "").toLowerCase();
+    const u = (v.voiceURI || "").toLowerCase();
     return (
-      l.includes("hk") || 
-      l.includes("cantonese") ||
+      l.includes("hk") ||
       l.includes("yue") ||
-      n.includes("cantonese") || 
-      n.includes("hong kong") || 
-      n.includes("hongkong") || 
-      n.includes("hk") || 
-      n.includes("sinji") || 
-      n.includes("sin-ji") || 
-      n.includes("粵") || 
-      n.includes("粤") || 
-      n.includes("廣東") || 
+      l.includes("zh-yue") ||
+      n.includes("cantonese") ||
+      n.includes("hong kong") ||
+      n.includes("hongkong") ||
+      n.includes("hk") ||
+      n.includes("sinji") ||
+      n.includes("sin-ji") ||
+      n.includes("粵") ||
+      n.includes("粤") ||
+      n.includes("廣東") ||
       n.includes("广东") ||
-      n.includes("yuet")
+      n.includes("yuet") ||
+      u.includes("zh-hk") ||
+      u.includes("sin-ji")
     );
   };
 
   // Helper matching rule to cleanly identify if a voice is Mandarin/Putonghua
   const isMandarinVoice = (v: SpeechSynthesisVoice) => {
-    const l = v.lang.toLowerCase();
-    const n = v.name.toLowerCase();
-    
+    const l = (v.lang || "").toLowerCase().replace(/_/g, "-");
+    const n = (v.name || "").toLowerCase();
+
     // Explicitly must NOT be a Cantonese voice to prevent cross-talk
     if (isCantoneseVoice(v)) {
       return false;
     }
-    
-    const isChineseLang = l.includes("zh") || l.includes("cmn");
+
     return (
-      isChineseLang ||
-      l.includes("cn") ||
-      l.includes("tw") ||
-      l.includes("sg") ||
+      l.startsWith("zh-cn") ||
+      l.startsWith("zh-tw") ||
+      l.startsWith("zh-sg") ||
+      l.startsWith("zh-cmn") ||
+      l.startsWith("zh-hans") ||
+      l.startsWith("zh-hant") ||
+      l.startsWith("cmn") ||
       n.includes("tingting") ||
       n.includes("ting-ting") ||
+      n.includes("li-mu") ||
+      n.includes("yu-shu") ||
+      n.includes("mei-jia") ||
+      n.includes("meijia") ||
       n.includes("yating") ||
       n.includes("huihui") ||
       n.includes("yaoyao") ||
@@ -202,76 +238,131 @@ export function speakWord(word: string, lang: LanguageType) {
       n.includes("putonghua") ||
       n.includes("taiwan") ||
       n.includes("china") ||
-      n.includes("chinese") ||
+      n.includes("mainland") ||
       n.includes("普通話") ||
       n.includes("普通话") ||
       n.includes("國語") ||
-      n.includes("国语")
+      n.includes("国语") ||
+      (l.startsWith("zh") && !l.includes("hk") && !l.includes("yue"))
     );
   };
 
   if (lang === "cantonese") {
-    // 1. High priority Cantonese voice matching of available list
     selectedVoice = voices.find((v) => {
-      const l = v.lang.toLowerCase();
+      const l = (v.lang || "").toLowerCase();
       return isCantoneseVoice(v) && (l.includes("hk") || l.includes("cantonese"));
-    });
-
-    // 2. Generic fallback to any voice marked as Cantonese
-    if (!selectedVoice) {
-      selectedVoice = voices.find(isCantoneseVoice);
-    }
+    }) || voices.find(isCantoneseVoice) || null;
   } else {
     // Putonghua / Mandarin voice matching
-    // 1. Standard matching: Standard Mainland Mandarin voices (zh-CN / zh-Hans)
+    // 1. High priority: Mainland Mandarin voices (zh-CN / zh-Hans / Ting-Ting / etc.)
     selectedVoice = voices.find((v) => {
-      const l = v.lang.toLowerCase();
-      const n = v.name.toLowerCase();
-      return (
-        isMandarinVoice(v) && 
-        (l.includes("cn") || l.includes("hans") || n.includes("tingting") || n.includes("ting-ting") || n.includes("huihui") || n.includes("putonghua") || n.includes("china") || n.includes("mainland"))
-      );
-    });
-
-    // 2. Generic fallback: Taiwan Mandarin voices (zh-TW)
-    if (!selectedVoice) {
-      selectedVoice = voices.find((v) => {
-        const l = v.lang.toLowerCase();
-        const n = v.name.toLowerCase();
-        return isMandarinVoice(v) && (l.includes("tw") || l.includes("hant") || n.includes("taiwan") || n.includes("yating") || n.includes("traditional"));
-      });
-    }
-
-    // 3. Last resort fallback to any recognized Mandarin/Putonghua voice
-    if (!selectedVoice) {
-      selectedVoice = voices.find(isMandarinVoice);
-    }
+      const l = (v.lang || "").toLowerCase();
+      const n = (v.name || "").toLowerCase();
+      return isMandarinVoice(v) && (l.includes("cn") || l.includes("hans") || n.includes("ting") || n.includes("putonghua"));
+    }) ||
+    // 2. Secondary priority: Taiwan / standard Mandarin voices
+    voices.find((v) => {
+      const l = (v.lang || "").toLowerCase();
+      return isMandarinVoice(v) && (l.includes("tw") || l.includes("hant"));
+    }) ||
+    // 3. Fallback to any recognized Mandarin voice
+    voices.find(isMandarinVoice) || null;
   }
 
   if (selectedVoice) {
-    // Overcome of iOS/Safari system default audio routing logic:
-    // If selectedVoice has a generic 'zh' language code or standard sub-types, force explicit regional sub-tags ('zh-CN' / 'zh-HK')
-    // so Safari has no excuse to redirect Standard Mandarin/Putonghua to default Cantonese Siri locale voice.
     let voiceLang = selectedVoice.lang;
     const lowerL = voiceLang.toLowerCase();
     if (lowerL === "zh" || lowerL === "zh-chs" || lowerL === "zh-cht" || lowerL === "zh-hans" || lowerL === "zh-hant") {
       voiceLang = lang === "cantonese" ? "zh-HK" : "zh-CN";
     }
-    
+
     utterance.lang = voiceLang;
     utterance.voice = selectedVoice;
   } else {
-    // No matching speech synthesis engine locally installed on this device: fallback to explicit hardcoded standard regional codes
     utterance.lang = lang === "cantonese" ? "zh-HK" : "zh-CN";
   }
 
-  utterance.rate = 0.82; // slightly slower for better student comprehension
+  utterance.rate = 0.82;
   utterance.pitch = 1.0;
 
-  // iOS Safari / macOS Safari strongly restrict browser SpeechSynthesis unless played synchronously 
-  // directly inside a user interaction call stack. Eliminating the 45ms asynchronous delay makes sure 
-  // the browser accepts selected voice parameters and prevents fallback to default Cantonese Siri voices.
-  window.speechSynthesis.speak(utterance);
+  try {
+    window.speechSynthesis.speak(utterance);
+    return true;
+  } catch (e) {
+    console.warn("SpeechSynthesis error:", e);
+    return false;
+  }
+}
+
+export function speakWord(word: string, lang: LanguageType) {
+  if (!word || typeof window === "undefined") return false;
+
+  const trimmed = word.trim();
+  const cacheKey = `${lang}:${trimmed}`;
+
+  // Stop any active speech or audio
+  if (currentAudioElement) {
+    try {
+      currentAudioElement.pause();
+      currentAudioElement.currentTime = 0;
+    } catch {}
+    currentAudioElement = null;
+  }
+  if ("speechSynthesis" in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {}
+  }
+
+  // 1. If audio is in memory cache, play instantly (guarantees 100% accurate Mandarin on iPhone iOS)
+  if (clientAudioCache.has(cacheKey)) {
+    const dataUrl = clientAudioCache.get(cacheKey)!;
+    const audio = new Audio(dataUrl);
+    currentAudioElement = audio;
+    audio.play().catch((err) => {
+      console.warn("Cached audio playback failed, falling back to Web Speech:", err);
+      speakWithWebSpeech(trimmed, lang);
+    });
+    return true;
+  }
+
+  // 2. If online and not cached, request studio audio via /api/tts
+  fetch("/api/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ word: trimmed, lang }),
+  })
+    .then((res) => res.json())
+    .then((data) => {
+      if (data && data.audio) {
+        clientAudioCache.set(cacheKey, data.audio);
+        const audio = new Audio(data.audio);
+        currentAudioElement = audio;
+        audio.play().catch(() => {
+          speakWithWebSpeech(trimmed, lang);
+        });
+      } else {
+        // Fallback to Web Speech API if server returned fallback
+        speakWithWebSpeech(trimmed, lang);
+      }
+    })
+    .catch((err) => {
+      console.warn("TTS API fetch error, falling back to Web Speech:", err);
+      speakWithWebSpeech(trimmed, lang);
+    });
+
+  // For instant user feedback, trigger client web speech if browser has an authentic matching voice
+  const voices = "speechSynthesis" in window ? window.speechSynthesis.getVoices() : [];
+  const hasDedicatedMandarinVoice = voices.some((v) => {
+    const l = (v.lang || "").toLowerCase();
+    const n = (v.name || "").toLowerCase();
+    return (l.includes("cn") || l.includes("tw") || n.includes("ting") || n.includes("mandarin")) && !l.includes("hk") && !n.includes("sin-ji");
+  });
+
+  // If on a browser with genuine Mandarin voice installed (or for Cantonese), play WebSpeech immediately while API caches
+  if (lang === "cantonese" || hasDedicatedMandarinVoice) {
+    speakWithWebSpeech(trimmed, lang);
+  }
 
   return true;
 }
