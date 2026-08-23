@@ -1,0 +1,6 @@
+{
+  "name": "HK 詞語 Flash Cards",
+  "description": "A flashcard app for learning Hong Kong vocabulary. Includes highly accurate Gemini-powered OCR for handwritten notes and text images, along with speech synthesis supporting both Cantonese and Putonghua.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
